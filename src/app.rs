@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -8,7 +8,9 @@ use eframe::egui::{
 
 use crate::cbz::{
     is_cbz_path, list_cbz_files, move_pages_between_archives, numbered_filename, CbzArchive,
+    SaveOutcome,
 };
+use crate::similarity::SimilarityScanner;
 use crate::thumbnails::{decode_full_image, ThumbEntry, ThumbnailManager};
 
 #[derive(Clone, Copy)]
@@ -73,10 +75,10 @@ fn stroke(width: f32, color: Color32) -> Stroke {
     Stroke::new(width, color)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewMode {
-    All,
-    Single(usize),
+struct SimilarPanelState {
+    ref_page_id: u64,
+    max_hamming: u32,
+    excluded_ids: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -123,6 +125,7 @@ enum GridAction {
     },
     StartDrag(usize, usize),
     Preview(usize, usize),
+    FindSimilar(usize, usize),
     InsertBefore(usize, usize),
     InsertAfter(usize, usize),
     Replace(usize, usize),
@@ -133,7 +136,6 @@ enum GridAction {
     AppendEnd(usize),
     SaveArchive(usize),
     RevertArchive(usize),
-    FocusArchive(usize),
 }
 
 enum VirtualRow {
@@ -156,7 +158,6 @@ pub struct CbzEditorApp {
     folder: Option<PathBuf>,
     archives: Vec<CbzArchive>,
     search_query: String,
-    view_mode: ViewMode,
 
     selected: BTreeSet<(usize, usize)>,
     selection_anchor: Option<(usize, usize)>,
@@ -167,8 +168,13 @@ pub struct CbzEditorApp {
     scroll_y: f32,
     scroll_target_y: f32,
     scroll_max_y: f32,
+    section_offsets: HashMap<usize, f32>,
+    active_cbz_idx: Option<usize>,
+    pending_scroll_to_cbz: Option<usize>,
 
     thumbs: ThumbnailManager,
+    similarity: SimilarityScanner,
+    similar_panel: Option<SimilarPanelState>,
     preview: Option<PreviewState>,
     pending_action: Option<PendingAction>,
     status: Option<StatusMessage>,
@@ -183,7 +189,6 @@ impl CbzEditorApp {
             folder: None,
             archives: Vec::new(),
             search_query: String::new(),
-            view_mode: ViewMode::All,
             selected: BTreeSet::new(),
             selection_anchor: None,
             drag_pages: None,
@@ -192,7 +197,12 @@ impl CbzEditorApp {
             scroll_y: 0.0,
             scroll_target_y: 0.0,
             scroll_max_y: 0.0,
+            section_offsets: HashMap::new(),
+            active_cbz_idx: None,
+            pending_scroll_to_cbz: None,
             thumbs: ThumbnailManager::new(cc.egui_ctx.clone()),
+            similarity: SimilarityScanner::new(),
+            similar_panel: None,
             preview: None,
             pending_action: None,
             status: None,
@@ -253,23 +263,24 @@ impl CbzEditorApp {
                 }
 
                 self.thumbs.clear();
+                self.similarity.clear();
+                self.similar_panel = None;
                 self.preview = None;
                 self.selected.clear();
                 self.selection_anchor = None;
                 self.drag_pages = None;
                 self.search_query.clear();
+                self.section_offsets.clear();
+                self.active_cbz_idx = None;
                 self.reset_scroll();
                 self.folder = Some(folder.clone());
                 self.archives = archives;
 
                 if let Some(target_path) = focus_cbz {
-                    if let Some(idx) = self.archives.iter().position(|a| a.path == target_path) {
-                        self.view_mode = ViewMode::Single(idx);
-                    } else {
-                        self.view_mode = ViewMode::All;
-                    }
+                    self.pending_scroll_to_cbz =
+                        self.archives.iter().position(|a| a.path == target_path);
                 } else {
-                    self.view_mode = ViewMode::All;
+                    self.pending_scroll_to_cbz = None;
                 }
 
                 let total_cbzs = self.archives.len();
@@ -320,13 +331,21 @@ impl CbzEditorApp {
         if !archive.dirty {
             return true;
         }
+        let name = archive.file_name().to_string();
         let result = self.thumbs.with_io_pause(|| archive.save());
         match result {
-            Ok(()) => {
-                let count = archive.page_count();
-                let name = archive.file_name().to_string();
+            Ok(SaveOutcome::Saved) => {
+                let count = self.archives[cbz_idx].page_count();
                 self.set_status(
                     format!("Saved {} ({} sequentially numbered pages)", name, count),
+                    StatusKind::Success,
+                );
+                true
+            }
+            Ok(SaveOutcome::DeletedEmpty) => {
+                self.remove_archive_from_state(cbz_idx);
+                self.set_status(
+                    format!("Deleted empty archive '{}'", name),
                     StatusKind::Success,
                 );
                 true
@@ -351,12 +370,18 @@ impl CbzEditorApp {
         }
 
         let mut saved = 0usize;
+        let mut deleted_indices = Vec::new();
         for idx in dirty_indices {
             if let Some(archive) = self.archives.get_mut(idx) {
                 let res = self.thumbs.with_io_pause(|| archive.save());
                 match res {
-                    Ok(()) => saved += 1,
+                    Ok(SaveOutcome::Saved) => saved += 1,
+                    Ok(SaveOutcome::DeletedEmpty) => deleted_indices.push(idx),
                     Err(err) => {
+                        // Clean up any already-deleted archives before returning.
+                        for d in deleted_indices.into_iter().rev() {
+                            self.remove_archive_from_state(d);
+                        }
                         self.set_status(err, StatusKind::Error);
                         return false;
                     }
@@ -364,15 +389,51 @@ impl CbzEditorApp {
             }
         }
 
-        self.set_status(
-            format!(
+        let deleted_count = deleted_indices.len();
+        for d in deleted_indices.into_iter().rev() {
+            self.remove_archive_from_state(d);
+        }
+
+        let msg = match (saved, deleted_count) {
+            (s, 0) => format!(
                 "Saved {} CBZ archive{} with sequential page numbering",
-                saved,
-                if saved == 1 { "" } else { "s" }
+                s,
+                if s == 1 { "" } else { "s" }
             ),
-            StatusKind::Success,
-        );
+            (0, d) => format!(
+                "Deleted {} empty CBZ archive{}",
+                d,
+                if d == 1 { "" } else { "s" }
+            ),
+            (s, d) => format!(
+                "Saved {} CBZ archive{}, deleted {} empty archive{}",
+                s,
+                if s == 1 { "" } else { "s" },
+                d,
+                if d == 1 { "" } else { "s" }
+            ),
+        };
+        self.set_status(msg, StatusKind::Success);
         true
+    }
+
+    fn remove_archive_from_state(&mut self, cbz_idx: usize) {
+        if cbz_idx >= self.archives.len() {
+            return;
+        }
+        let removed = self.archives.remove(cbz_idx);
+        for p in &removed.pages {
+            self.thumbs.remove(p.id);
+            self.similarity.remove_page(p.id);
+        }
+        self.selected.clear();
+        self.selection_anchor = None;
+        self.drag_pages = None;
+        self.preview = None;
+        self.section_offsets.clear();
+        if self.active_cbz_idx == Some(cbz_idx) {
+            self.active_cbz_idx = None;
+        }
     }
 
     fn revert_archive(&mut self, cbz_idx: usize) {
@@ -416,27 +477,111 @@ impl CbzEditorApp {
         self.set_status("Reverted all unsaved CBZ archives", StatusKind::Info);
     }
 
-    fn navigate_view(&mut self, delta: isize) {
-        if self.archives.is_empty() {
+    fn scroll_to_cbz(&mut self, cbz_idx: usize) {
+        if let Some(&y) = self.section_offsets.get(&cbz_idx) {
+            self.scroll_target_y = y.clamp(0.0, self.scroll_max_y);
+            self.active_cbz_idx = Some(cbz_idx);
+        } else {
+            self.pending_scroll_to_cbz = Some(cbz_idx);
+        }
+    }
+
+    fn navigate_cbz(&mut self, delta: isize) {
+        let visible = self.filtered_archive_indices();
+        if visible.is_empty() {
             return;
         }
-        match self.view_mode {
-            ViewMode::All => {
-                if delta > 0 {
-                    self.view_mode = ViewMode::Single(0);
-                    self.reset_scroll();
+        let current_pos = self
+            .active_cbz_idx
+            .and_then(|idx| visible.iter().position(|&v| v == idx))
+            .unwrap_or(0);
+        let next_pos = (current_pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.scroll_to_cbz(visible[next_pos]);
+    }
+
+    fn start_find_similar(&mut self, ctx: &egui::Context, cbz_idx: usize, page_idx: usize) {
+        let Some(page_id) = self
+            .archives
+            .get(cbz_idx)
+            .and_then(|a| a.pages.get(page_idx))
+            .map(|p| p.id)
+        else {
+            return;
+        };
+
+        self.similar_panel = Some(SimilarPanelState {
+            ref_page_id: page_id,
+            max_hamming: 8,
+            excluded_ids: HashSet::new(),
+        });
+
+        // Queue all pages across all archives for perceptual hashing (already-hashed pages are skipped).
+        let mut items = Vec::with_capacity(self.total_page_count());
+        // Put the reference page first so its fingerprint is ready immediately.
+        if let Some(ref_page) = self.archives[cbz_idx].pages.get(page_idx) {
+            items.push((ref_page.id, ref_page.source.clone()));
+        }
+        for archive in &self.archives {
+            for page in &archive.pages {
+                if page.id != page_id {
+                    items.push((page.id, page.source.clone()));
                 }
             }
-            ViewMode::Single(idx) => {
-                let next = idx as isize + delta;
-                if next < 0 {
-                    self.view_mode = ViewMode::All;
-                    self.reset_scroll();
-                } else if (next as usize) < self.archives.len() {
-                    self.view_mode = ViewMode::Single(next as usize);
-                    self.reset_scroll();
+        }
+        self.similarity.start_scan(ctx.clone(), items);
+        self.set_status("Scanning library for similar images...", StatusKind::Info);
+    }
+
+    fn find_page_by_id(&self, page_id: u64) -> Option<(usize, usize)> {
+        for (c, archive) in self.archives.iter().enumerate() {
+            for (p, page) in archive.pages.iter().enumerate() {
+                if page.id == page_id {
+                    return Some((c, p));
                 }
             }
+        }
+        None
+    }
+
+    fn remove_pages_by_coords(&mut self, mut targets: Vec<(usize, usize)>) {
+        if targets.is_empty() {
+            return;
+        }
+        targets.sort_unstable();
+        targets.dedup();
+
+        let mut touched_cbzs: BTreeSet<usize> = BTreeSet::new();
+        let mut removed_count = 0usize;
+
+        for (cbz_idx, page_idx) in targets.into_iter().rev() {
+            if let Some(archive) = self.archives.get_mut(cbz_idx) {
+                if let Some(id) = archive.pages.get(page_idx).map(|p| p.id) {
+                    if archive.remove_page(page_idx) {
+                        self.thumbs.remove(id);
+                        self.similarity.remove_page(id);
+                        touched_cbzs.insert(cbz_idx);
+                        removed_count += 1;
+                    }
+                }
+            }
+        }
+
+        self.selected.clear();
+        self.selection_anchor = None;
+        self.drag_pages = None;
+
+        if removed_count > 0 {
+            let cbz_count = touched_cbzs.len();
+            self.set_status(
+                format!(
+                    "Removed {} page{} across {} CBZ{} (unsaved)",
+                    removed_count,
+                    if removed_count == 1 { "" } else { "s" },
+                    cbz_count,
+                    if cbz_count == 1 { "" } else { "s" }
+                ),
+                StatusKind::Info,
+            );
         }
     }
 
@@ -567,43 +712,8 @@ impl CbzEditorApp {
     }
 
     fn remove_selected_pages(&mut self) {
-        if self.selected.is_empty() {
-            return;
-        }
         let targets: Vec<(usize, usize)> = self.selected.iter().copied().collect();
-        let mut touched_cbzs: BTreeSet<usize> = BTreeSet::new();
-        let mut removed_count = 0usize;
-
-        // Remove in reverse order so earlier indices remain valid.
-        for (cbz_idx, page_idx) in targets.into_iter().rev() {
-            if let Some(archive) = self.archives.get_mut(cbz_idx) {
-                if let Some(id) = archive.pages.get(page_idx).map(|p| p.id) {
-                    if archive.remove_page(page_idx) {
-                        self.thumbs.remove(id);
-                        touched_cbzs.insert(cbz_idx);
-                        removed_count += 1;
-                    }
-                }
-            }
-        }
-
-        self.selected.clear();
-        self.selection_anchor = None;
-        self.drag_pages = None;
-
-        if removed_count > 0 {
-            let cbz_count = touched_cbzs.len();
-            self.set_status(
-                format!(
-                    "Removed {} page{} across {} CBZ{} (unsaved)",
-                    removed_count,
-                    if removed_count == 1 { "" } else { "s" },
-                    cbz_count,
-                    if cbz_count == 1 { "" } else { "s" }
-                ),
-                StatusKind::Info,
-            );
-        }
+        self.remove_pages_by_coords(targets);
     }
 
     fn move_pages_to(&mut self, sources: &[(usize, usize)], target_cbz: usize, target_index: usize) {
@@ -749,19 +859,8 @@ impl CbzEditorApp {
         let typing = ctx.wants_keyboard_input();
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-            match self.view_mode {
-                ViewMode::Single(idx) => {
-                    if self.archives.get(idx).map(|a| a.dirty).unwrap_or(false) {
-                        self.save_archive(idx);
-                    } else if self.dirty_count() > 0 {
-                        self.save_all_dirty();
-                    }
-                }
-                ViewMode::All => {
-                    if self.dirty_count() > 0 {
-                        self.save_all_dirty();
-                    }
-                }
+            if self.dirty_count() > 0 {
+                self.save_all_dirty();
             }
         }
 
@@ -796,29 +895,28 @@ impl CbzEditorApp {
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
-            let target_cbzs: Vec<usize> = match self.view_mode {
-                ViewMode::Single(idx) if idx < self.archives.len() => vec![idx],
-                _ => {
-                    if let Some((anchor_cbz, _)) = self.selection_anchor {
-                        vec![anchor_cbz]
-                    } else {
-                        self.filtered_archive_indices()
-                    }
-                }
+            let target_cbzs: Vec<usize> = if let Some((anchor_cbz, _)) = self.selection_anchor {
+                vec![anchor_cbz]
+            } else if let Some(active) = self.active_cbz_idx {
+                vec![active]
+            } else {
+                self.filtered_archive_indices()
             };
             self.selected.clear();
             for c in target_cbzs {
-                for p in 0..self.archives[c].page_count() {
-                    self.selected.insert((c, p));
+                if c < self.archives.len() {
+                    for p in 0..self.archives[c].page_count() {
+                        self.selected.insert((c, p));
+                    }
                 }
             }
             return;
         }
 
         if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
-            self.navigate_view(-1);
+            self.navigate_cbz(-1);
         } else if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
-            self.navigate_view(1);
+            self.navigate_cbz(1);
         } else if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             if !self.selected.is_empty() {
                 self.remove_selected_pages();
@@ -863,15 +961,13 @@ impl CbzEditorApp {
             return;
         }
 
-        // Append dropped images to the focused CBZ, or the CBZ of the currently selected page.
-        let target_cbz = match self.view_mode {
-            ViewMode::Single(idx) => Some(idx),
-            ViewMode::All => self
-                .selection_anchor
-                .or_else(|| self.selected.iter().next().copied())
-                .map(|(c, _)| c)
-                .or_else(|| if self.archives.len() == 1 { Some(0) } else { None }),
-        };
+        // Append dropped images to the CBZ of the currently selected page or active scrolled CBZ.
+        let target_cbz = self
+            .selection_anchor
+            .or_else(|| self.selected.iter().next().copied())
+            .map(|(c, _)| c)
+            .or(self.active_cbz_idx)
+            .or_else(|| if !self.archives.is_empty() { Some(0) } else { None });
 
         if let Some(cbz_idx) = target_cbz {
             let end = self
@@ -998,63 +1094,7 @@ impl CbzEditorApp {
                     }
                 });
 
-                ui.add_space(8.0);
-
-                // "All CBZs (Global Grid)" row pinned at the top of the list.
-                if !self.archives.is_empty() {
-                    let is_all = self.view_mode == ViewMode::All;
-                    let total_pages = self.total_page_count();
-                    let all_resp = egui::Frame::new()
-                        .fill(if is_all { p.bg_card_selected } else { p.bg_card })
-                        .stroke(if is_all {
-                            stroke(1.5, ACCENT)
-                        } else {
-                            stroke(1.0, p.border_subtle)
-                        })
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let label_w = (ui.available_width() - 56.0).max(60.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(label_w, 18.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("All CBZs (Global Grid)")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(p.text_primary),
-                                        );
-                                    },
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::Frame::new()
-                                        .fill(p.bg_thumb_well)
-                                        .corner_radius(CornerRadius::same(10))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{}p", total_pages))
-                                                    .size(11.0)
-                                                    .color(p.text_muted),
-                                            );
-                                        });
-                                });
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-
-                    if all_resp.clicked() && self.view_mode != ViewMode::All {
-                        self.view_mode = ViewMode::All;
-                        self.reset_scroll();
-                    }
-
-                    ui.add_space(6.0);
-                }
-
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
 
@@ -1072,7 +1112,7 @@ impl CbzEditorApp {
                         for &idx in &visible_indices {
                             let archive = &self.archives[idx];
                             let file_name = archive.file_name();
-                            let is_active = self.view_mode == ViewMode::Single(idx);
+                            let is_active = self.active_cbz_idx == Some(idx);
                             let page_count = archive.page_count();
 
                             let fill = if is_active { p.bg_card_selected } else { p.bg_card };
@@ -1127,7 +1167,11 @@ impl CbzEditorApp {
                                                     ui.label(
                                                         RichText::new(format!("{}p", page_count))
                                                             .size(11.0)
-                                                            .color(p.text_muted),
+                                                            .color(if page_count == 0 {
+                                                                DANGER
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
                                                     );
                                                 });
                                         });
@@ -1135,7 +1179,7 @@ impl CbzEditorApp {
                                 })
                                 .response
                                 .interact(egui::Sense::click())
-                                .on_hover_text(file_name);
+                                .on_hover_text(format!("Click to scroll to {}", file_name));
 
                             if row_resp.clicked() {
                                 clicked_idx = Some(idx);
@@ -1156,10 +1200,7 @@ impl CbzEditorApp {
                     });
 
                 if let Some(idx) = clicked_idx {
-                    if self.view_mode != ViewMode::Single(idx) {
-                        self.view_mode = ViewMode::Single(idx);
-                        self.reset_scroll();
-                    }
+                    self.scroll_to_cbz(idx);
                 }
 
                 ui.add_space(4.0);
@@ -1186,15 +1227,13 @@ impl CbzEditorApp {
                     .stroke(stroke(1.0, p.border_subtle)),
             )
             .show(ctx, |ui| {
-                let has_archives = !self.archives.is_empty();
-                let has_prev = match self.view_mode {
-                    ViewMode::All => false,
-                    ViewMode::Single(_) => has_archives,
-                };
-                let has_next = match self.view_mode {
-                    ViewMode::All => has_archives,
-                    ViewMode::Single(i) => i + 1 < self.archives.len(),
-                };
+                let visible_cbzs = self.filtered_archive_indices();
+                let active_pos = self
+                    .active_cbz_idx
+                    .and_then(|idx| visible_cbzs.iter().position(|&v| v == idx))
+                    .unwrap_or(0);
+                let has_prev = !visible_cbzs.is_empty() && active_pos > 0;
+                let has_next = !visible_cbzs.is_empty() && active_pos + 1 < visible_cbzs.len();
                 let dirty_total = self.dirty_count();
 
                 ui.horizontal(|ui| {
@@ -1208,10 +1247,10 @@ impl CbzEditorApp {
                                 .stroke(stroke(1.0, p.border_subtle))
                                 .corner_radius(CornerRadius::same(6)),
                         )
-                        .on_hover_text("Previous view (Alt+Left)")
+                        .on_hover_text("Scroll to previous CBZ (Alt+Left)")
                         .clicked()
                     {
-                        self.navigate_view(-1);
+                        self.navigate_cbz(-1);
                     }
 
                     if ui
@@ -1222,10 +1261,10 @@ impl CbzEditorApp {
                                 .stroke(stroke(1.0, p.border_subtle))
                                 .corner_radius(CornerRadius::same(6)),
                         )
-                        .on_hover_text("Next CBZ (Alt+Right)")
+                        .on_hover_text("Scroll to next CBZ (Alt+Right)")
                         .clicked()
                     {
-                        self.navigate_view(1);
+                        self.navigate_cbz(1);
                     }
 
                     ui.separator();
@@ -1237,61 +1276,32 @@ impl CbzEditorApp {
                                 .color(p.text_muted),
                         );
                     } else {
-                        match self.view_mode {
-                            ViewMode::All => {
+                        ui.label(
+                            RichText::new(format!(
+                                "All CBZs ({} archive{})",
+                                self.archives.len(),
+                                if self.archives.len() == 1 { "" } else { "s" }
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        let total_pages = self.total_page_count();
+                        egui::Frame::new()
+                            .fill(p.bg_card)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "All CBZs ({} archives)",
-                                        self.archives.len()
+                                        "{} page{}",
+                                        total_pages,
+                                        if total_pages == 1 { "" } else { "s" }
                                     ))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(p.text_primary),
+                                    .size(12.0)
+                                    .color(p.text_muted),
                                 );
-                                let total_pages = self.total_page_count();
-                                egui::Frame::new()
-                                    .fill(p.bg_card)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} page{}",
-                                                total_pages,
-                                                if total_pages == 1 { "" } else { "s" }
-                                            ))
-                                            .size(12.0)
-                                            .color(p.text_muted),
-                                        );
-                                    });
-                            }
-                            ViewMode::Single(idx) => {
-                                if let Some(archive) = self.archives.get(idx) {
-                                    ui.label(
-                                        RichText::new(archive.file_name())
-                                            .size(15.0)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    );
-                                    let count = archive.page_count();
-                                    egui::Frame::new()
-                                        .fill(p.bg_card)
-                                        .corner_radius(CornerRadius::same(10))
-                                        .inner_margin(Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} page{}",
-                                                    count,
-                                                    if count == 1 { "" } else { "s" }
-                                                ))
-                                                .size(12.0)
-                                                .color(p.text_muted),
-                                            );
-                                        });
-                                }
-                            }
-                        }
+                            });
 
                         if dirty_total > 0 {
                             egui::Frame::new()
@@ -1362,7 +1372,7 @@ impl CbzEditorApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let save_enabled = dirty_total > 0;
-                        let save_label = if dirty_total > 1 || self.view_mode == ViewMode::All {
+                        let save_label = if dirty_total > 1 {
                             "Save All (Ctrl+S)"
                         } else {
                             "Save (Ctrl+S)"
@@ -1498,16 +1508,7 @@ impl CbzEditorApp {
             .map(|v| v.iter().copied().collect())
             .unwrap_or_default();
 
-        let displayed_indices: Vec<usize> = match self.view_mode {
-            ViewMode::All => self.filtered_archive_indices(),
-            ViewMode::Single(idx) => {
-                if idx < self.archives.len() {
-                    vec![idx]
-                } else {
-                    Vec::new()
-                }
-            }
-        };
+        let displayed_indices: Vec<usize> = self.filtered_archive_indices();
 
         egui::CentralPanel::default()
             .frame(
@@ -1597,10 +1598,13 @@ impl CbzEditorApp {
                     .floor()
                     .max(1.0) as usize;
 
-                // Build a lightweight virtual row list with exact heights for O(1) viewport culling.
+                // Build a lightweight virtual row list with exact heights for O(1) viewport culling,
+                // and record each CBZ's vertical offset for sidebar jump-to-scroll.
                 let mut rows: Vec<VirtualRow> = Vec::new();
                 let mut total_content_h = 0.0f32;
+                self.section_offsets.clear();
                 for &cbz_idx in &displayed_indices {
+                    self.section_offsets.insert(cbz_idx, total_content_h);
                     let total_items = self.archives[cbz_idx].page_count() + 1;
                     let h_hdr = header_h + 10.0;
                     rows.push(VirtualRow::SectionHeader {
@@ -1630,6 +1634,13 @@ impl CbzEditorApp {
 
                 let grid_rect = ui.available_rect_before_wrap();
                 self.scroll_max_y = (total_content_h - grid_rect.height()).max(0.0);
+
+                if let Some(target_cbz) = self.pending_scroll_to_cbz.take() {
+                    if let Some(&y) = self.section_offsets.get(&target_cbz) {
+                        self.scroll_target_y = y.clamp(0.0, self.scroll_max_y);
+                        self.active_cbz_idx = Some(target_cbz);
+                    }
+                }
 
                 // Intercept mouse wheel over the grid for smooth, faster exponential-decay scrolling
                 // (and Ctrl+Wheel to zoom thumbnails).
@@ -1693,6 +1704,22 @@ impl CbzEditorApp {
                     false
                 };
 
+                // Highlight in the sidebar whichever CBZ section is currently at the top of the viewport.
+                if !displayed_indices.is_empty() {
+                    let probe_y = self.scroll_y + 40.0;
+                    let mut current = displayed_indices[0];
+                    for &cbz_idx in &displayed_indices {
+                        if let Some(&sec_y) = self.section_offsets.get(&cbz_idx) {
+                            if sec_y <= probe_y {
+                                current = cbz_idx;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.active_cbz_idx = Some(current);
+                }
+
                 let prev_scroll_y = self.scroll_y;
                 let scroll_output = egui::ScrollArea::vertical()
                     .id_salt("global_thumb_grid_scroll")
@@ -1743,7 +1770,6 @@ impl CbzEditorApp {
                                         ui,
                                         cbz_idx,
                                         archive,
-                                        self.view_mode == ViewMode::All,
                                         header_h,
                                         is_dragging,
                                         pointer_pos,
@@ -1989,6 +2015,9 @@ impl CbzEditorApp {
                     self.selection_anchor = Some((cbz_idx, page_idx));
                     self.open_preview(ctx, cbz_idx, page_idx);
                 }
+                GridAction::FindSimilar(cbz_idx, page_idx) => {
+                    self.start_find_similar(ctx, cbz_idx, page_idx);
+                }
                 GridAction::InsertBefore(cbz_idx, page_idx) => {
                     let cbz_name = self
                         .archives
@@ -2074,11 +2103,451 @@ impl CbzEditorApp {
                 GridAction::RevertArchive(cbz_idx) => {
                     self.pending_action = Some(PendingAction::RevertArchive(cbz_idx));
                 }
-                GridAction::FocusArchive(cbz_idx) => {
-                    self.view_mode = ViewMode::Single(cbz_idx);
-                    self.reset_scroll();
+            }
+        }
+    }
+
+    fn render_similar_panel(&mut self, ctx: &egui::Context) {
+        let Some(ref_page_id) = self.similar_panel.as_ref().map(|s| s.ref_page_id) else {
+            return;
+        };
+
+        let p = self.palette();
+        let ref_coords = self.find_page_by_id(ref_page_id);
+        let ref_fp = self.similarity.get(ref_page_id);
+        let max_hamming = self.similar_panel.as_ref().map(|s| s.max_hamming).unwrap_or(8);
+
+        // Compute live sorted matches across all archives.
+        struct SimilarMatch {
+            cbz_idx: usize,
+            page_idx: usize,
+            page_id: u64,
+            similarity_pct: f32,
+        }
+
+        let mut matches: Vec<SimilarMatch> = Vec::new();
+        if let Some(ref_fp) = ref_fp {
+            for (c, archive) in self.archives.iter().enumerate() {
+                for (pg, page) in archive.pages.iter().enumerate() {
+                    if let Some(fp) = self.similarity.get(page.id) {
+                        if page.id == ref_page_id || ref_fp.is_similar(&fp, max_hamming) {
+                            let pct = if page.id == ref_page_id {
+                                100.0
+                            } else {
+                                ref_fp.similarity_percent(&fp)
+                            };
+                            matches.push(SimilarMatch {
+                                cbz_idx: c,
+                                page_idx: pg,
+                                page_id: page.id,
+                                similarity_pct: pct,
+                            });
+                        }
+                    }
                 }
             }
+            matches.sort_by(|a, b| {
+                b.similarity_pct
+                    .partial_cmp(&a.similarity_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cbz_idx.cmp(&b.cbz_idx))
+                    .then_with(|| a.page_idx.cmp(&b.page_idx))
+            });
+        }
+
+        let mut close_panel = false;
+        let mut jump_to: Option<(usize, usize)> = None;
+        let mut delete_targets: Option<Vec<(usize, usize)>> = None;
+        let mut select_in_grid_targets: Option<Vec<(usize, usize)>> = None;
+
+        egui::SidePanel::right("similar_panel")
+            .resizable(true)
+            .default_width(350.0)
+            .min_width(275.0)
+            .max_width(520.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_panel)
+                    .inner_margin(Margin::symmetric(12, 12))
+                    .stroke(stroke(1.0, p.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Similar Images")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Close").size(12.0).color(p.text_primary),
+                                )
+                                .fill(p.bg_card)
+                                .stroke(stroke(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            close_panel = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Reference page summary card.
+                if let Some((rc, rp)) = ref_coords {
+                    let archive = &self.archives[rc];
+                    let page = &archive.pages[rp];
+                    let target_name = numbered_filename(rp, archive.page_count(), &page.extension);
+                    self.thumbs.request(page.id, &page.source);
+
+                    egui::Frame::new()
+                        .fill(p.bg_card)
+                        .stroke(stroke(1.0, ACCENT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                render_mini_thumb(ui, self.thumbs.get(page.id), Vec2::new(42.0, 58.0), p);
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Reference Image")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(ACCENT),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(archive.file_name())
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Page {} ({})", rp + 1, target_name))
+                                            .size(11.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            });
+                        });
+                } else {
+                    ui.label(
+                        RichText::new("Reference image was removed.")
+                            .size(12.0)
+                            .color(WARNING),
+                    );
+                }
+
+                ui.add_space(8.0);
+
+                // Tolerance slider (Strict <-> Loose).
+                if let Some(panel) = self.similar_panel.as_mut() {
+                    let tol_label = if panel.max_hamming <= 5 {
+                        "Strict"
+                    } else if panel.max_hamming <= 11 {
+                        "Balanced"
+                    } else {
+                        "Loose"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Tolerance")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut panel.max_hamming, 0..=20)
+                                .text(RichText::new(tol_label).size(11.5).color(p.text_muted)),
+                        );
+                    });
+                }
+
+                // Live progress bar while scanning un-cached pages.
+                if self.similarity.scanning && self.similarity.total_to_scan > 0 {
+                    ui.add_space(6.0);
+                    let frac = (self.similarity.scanned_so_far as f32
+                        / self.similarity.total_to_scan as f32)
+                        .clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!(
+                                "Scanning {} / {} pages...",
+                                self.similarity.scanned_so_far, self.similarity.total_to_scan
+                            ))
+                            .fill(ACCENT),
+                    );
+                }
+
+                ui.add_space(8.0);
+
+                let selected_matches: Vec<(usize, usize)> = if let Some(panel) = &self.similar_panel {
+                    matches
+                        .iter()
+                        .filter(|m| !panel.excluded_ids.contains(&m.page_id))
+                        .map(|m| (m.cbz_idx, m.page_idx))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let sel_count = selected_matches.len();
+
+                // Action bar: selection summary + All/None + Select in Grid + Delete Selected.
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} / {} selected", sel_count, matches.len()))
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !matches.is_empty(),
+                                egui::Button::new(RichText::new("None").size(11.5))
+                                    .fill(p.bg_card)
+                                    .stroke(stroke(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(panel) = self.similar_panel.as_mut() {
+                                for m in &matches {
+                                    panel.excluded_ids.insert(m.page_id);
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !matches.is_empty(),
+                                egui::Button::new(RichText::new("All").size(11.5))
+                                    .fill(p.bg_card)
+                                    .stroke(stroke(1.0, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            if let Some(panel) = self.similar_panel.as_mut() {
+                                panel.excluded_ids.clear();
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            sel_count > 0,
+                            egui::Button::new(
+                                RichText::new(format!("Delete Selected ({})", sel_count))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if sel_count > 0 { Color32::WHITE } else { p.text_muted }),
+                            )
+                            .fill(if sel_count > 0 { DANGER } else { p.bg_card })
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        delete_targets = Some(selected_matches.clone());
+                    }
+
+                    if ui
+                        .add_enabled(
+                            sel_count > 0,
+                            egui::Button::new(
+                                RichText::new("Select in Grid")
+                                    .size(12.0)
+                                    .color(p.text_primary),
+                            )
+                            .fill(p.bg_card)
+                            .stroke(stroke(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("Apply this selection to the main thumbnail grid")
+                        .clicked()
+                    {
+                        select_in_grid_targets = Some(selected_matches.clone());
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("similar_matches_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                        if matches.is_empty() && !self.similarity.scanning {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("No similar images found at this tolerance.")
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+
+                        for m in &matches {
+                            let archive = &self.archives[m.cbz_idx];
+                            let page = &archive.pages[m.page_idx];
+                            let target_name =
+                                numbered_filename(m.page_idx, archive.page_count(), &page.extension);
+                            self.thumbs.request(page.id, &page.source);
+
+                            let mut is_checked = self
+                                .similar_panel
+                                .as_ref()
+                                .map(|s| !s.excluded_ids.contains(&m.page_id))
+                                .unwrap_or(false);
+
+                            let fill = if is_checked {
+                                p.bg_card_selected
+                            } else {
+                                p.bg_card
+                            };
+                            let border = if is_checked {
+                                stroke(1.2, ACCENT)
+                            } else {
+                                stroke(1.0, p.border_subtle)
+                            };
+
+                            egui::Frame::new()
+                                .fill(fill)
+                                .stroke(border)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut is_checked, "").changed() {
+                                            if let Some(panel) = self.similar_panel.as_mut() {
+                                                if is_checked {
+                                                    panel.excluded_ids.remove(&m.page_id);
+                                                } else {
+                                                    panel.excluded_ids.insert(m.page_id);
+                                                }
+                                            }
+                                        }
+
+                                        render_mini_thumb(
+                                            ui,
+                                            self.thumbs.get(page.id),
+                                            Vec2::new(48.0, 64.0),
+                                            p,
+                                        );
+
+                                        ui.add_space(4.0);
+
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(archive.file_name())
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Page {} ({})",
+                                                    m.page_idx + 1,
+                                                    target_name
+                                                ))
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let pct_text = format!("{:.0}%", m.similarity_pct);
+                                                egui::Frame::new()
+                                                    .fill(p.bg_thumb_well)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(pct_text)
+                                                                .size(10.5)
+                                                                .color(SUCCESS),
+                                                        );
+                                                    });
+
+                                                if m.page_id == ref_page_id {
+                                                    egui::Frame::new()
+                                                        .fill(Color32::from_rgba_unmultiplied(
+                                                            79, 140, 255, 35,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(6, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("Reference")
+                                                                    .size(10.5)
+                                                                    .color(ACCENT),
+                                                            );
+                                                        });
+                                                }
+
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Jump")
+                                                                .size(10.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .fill(p.bg_card)
+                                                        .stroke(stroke(1.0, p.border_subtle))
+                                                        .corner_radius(CornerRadius::same(4)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    jump_to = Some((m.cbz_idx, m.page_idx));
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                        }
+                    });
+            });
+
+        if close_panel {
+            self.similar_panel = None;
+        }
+        if let Some((c, pg)) = jump_to {
+            self.selected.clear();
+            self.selected.insert((c, pg));
+            self.selection_anchor = Some((c, pg));
+            self.scroll_to_cbz(c);
+        }
+        if let Some(coords) = select_in_grid_targets {
+            self.selected.clear();
+            for item in &coords {
+                self.selected.insert(*item);
+            }
+            self.selection_anchor = coords.first().copied();
+            if let Some(&(first_c, _)) = coords.first() {
+                self.scroll_to_cbz(first_c);
+            }
+            self.set_status(
+                format!("Selected {} similar page(s) in the main grid", coords.len()),
+                StatusKind::Info,
+            );
+        }
+        if let Some(coords) = delete_targets {
+            self.remove_pages_by_coords(coords);
         }
     }
 
@@ -2331,16 +2800,59 @@ impl CbzEditorApp {
 impl eframe::App for CbzEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.thumbs.poll(ctx);
+        if self.similarity.poll() {
+            ctx.request_repaint();
+        }
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
 
-        self.render_sidebar(ctx);
         self.render_top_bar(ctx);
         self.render_status_bar(ctx);
+        self.render_sidebar(ctx);
+        self.render_similar_panel(ctx);
         self.render_main_grid(ctx);
         self.render_preview_modal(ctx);
         self.render_unsaved_modal(ctx);
         self.render_drag_overlay(ctx);
+    }
+}
+
+fn render_mini_thumb(
+    ui: &mut egui::Ui,
+    thumb_entry: Option<&ThumbEntry>,
+    size: Vec2,
+    p: ThemePalette,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), p.bg_thumb_well);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        stroke(1.0, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(ThumbEntry::Ready { texture, .. }) = thumb_entry {
+        let tex_size = texture.size_vec2();
+        let inner = rect.shrink(2.0);
+        let scale = (inner.width() / tex_size.x).min(inner.height() / tex_size.y);
+        let draw_size = tex_size * scale;
+        let img_rect = egui::Rect::from_center_size(inner.center(), draw_size);
+        painter.image(
+            texture.id(),
+            img_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "...",
+            FontId::proportional(11.0),
+            p.text_muted,
+        );
     }
 }
 
@@ -2349,7 +2861,6 @@ fn render_section_header(
     ui: &mut egui::Ui,
     cbz_idx: usize,
     archive: &CbzArchive,
-    in_global_view: bool,
     height: f32,
     is_dragging: bool,
     pointer_pos: Option<egui::Pos2>,
@@ -2371,24 +2882,12 @@ fn render_section_header(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                let name_label = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new(archive.file_name())
-                                .size(14.0)
-                                .strong()
-                                .color(if archive.dirty { WARNING } else { p.text_primary }),
-                        )
-                        .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(if in_global_view {
-                        "Click to focus on this CBZ only"
-                    } else {
-                        archive.file_name()
-                    });
-                if in_global_view && name_label.clicked() {
-                    action = Some(GridAction::FocusArchive(cbz_idx));
-                }
+                ui.label(
+                    RichText::new(archive.file_name())
+                        .size(14.0)
+                        .strong()
+                        .color(if archive.dirty { WARNING } else { p.text_primary }),
+                );
 
                 egui::Frame::new()
                     .fill(p.bg_card)
@@ -2403,11 +2902,25 @@ fn render_section_header(
                                 if count == 1 { "" } else { "s" }
                             ))
                             .size(11.5)
-                            .color(p.text_muted),
+                            .color(if count == 0 { DANGER } else { p.text_muted }),
                         );
                     });
 
-                if archive.dirty {
+                if archive.page_count() == 0 && archive.dirty {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(248, 81, 73, 35))
+                        .stroke(stroke(1.0, DANGER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Empty — will delete file on save")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(DANGER),
+                            );
+                        });
+                } else if archive.dirty {
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(227, 179, 65, 35))
                         .stroke(stroke(1.0, WARNING))
@@ -2725,6 +3238,10 @@ fn render_page_card(
 
         if ui.button("Preview Full Size").clicked() {
             action = Some(GridAction::Preview(cbz_idx, page_idx));
+            ui.close_menu();
+        }
+        if ui.button("Find Similar Images...").clicked() {
+            action = Some(GridAction::FindSimilar(cbz_idx, page_idx));
             ui.close_menu();
         }
 

@@ -2,6 +2,7 @@
 
 mod app;
 mod cbz;
+mod similarity;
 mod thumbnails;
 
 use std::path::PathBuf;

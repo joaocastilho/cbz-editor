@@ -14,6 +14,12 @@ pub fn next_global_page_id() -> u64 {
     GLOBAL_PAGE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    DeletedEmpty,
+}
+
 #[derive(Clone, Debug)]
 pub enum PageSource {
     /// Stored inside the CBZ archive on disk under this exact ZIP entry name.
@@ -308,8 +314,18 @@ impl CbzArchive {
     }
 
     /// Streams existing ZIP entries and newly added images into a fresh sequentially-numbered CBZ,
-    /// then atomically replaces the original file.
-    pub fn save(&mut self) -> Result<(), String> {
+    /// then atomically replaces the original file. If the archive has 0 pages, deletes the file.
+    pub fn save(&mut self) -> Result<SaveOutcome, String> {
+        if self.pages.is_empty() {
+            if self.path.exists() {
+                fs::remove_file(&self.path).map_err(|e| {
+                    format!("Failed to delete empty CBZ '{}': {}", self.path.display(), e)
+                })?;
+            }
+            self.dirty = false;
+            return Ok(SaveOutcome::DeletedEmpty);
+        }
+
         let parent = self
             .path
             .parent()
@@ -469,7 +485,7 @@ impl CbzArchive {
             page.original_name = new_name;
         }
         self.dirty = false;
-        Ok(())
+        Ok(SaveOutcome::Saved)
     }
 }
 
@@ -716,5 +732,22 @@ mod tests {
         assert_eq!(reloaded2.pages[1].read_bytes().unwrap(), a1);
         assert_eq!(reloaded2.pages[2].read_bytes().unwrap(), a3);
         assert_eq!(reloaded2.pages[3].read_bytes().unwrap(), b2);
+    }
+
+    #[test]
+    fn saving_empty_cbz_deletes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz_path = dir.path().join("empty_soon.cbz");
+        create_test_cbz(&cbz_path, &[("001.png", make_png_bytes(50, 100, 150))]);
+        assert!(cbz_path.exists());
+
+        let mut archive = CbzArchive::open_index(&cbz_path).unwrap();
+        assert!(archive.remove_page(0));
+        assert_eq!(archive.page_count(), 0);
+
+        let outcome = archive.save().unwrap();
+        assert_eq!(outcome, SaveOutcome::DeletedEmpty);
+        assert!(!archive.dirty);
+        assert!(!cbz_path.exists());
     }
 }

@@ -7,17 +7,19 @@ Open a folder full of `.cbz` files, browse all inner page thumbnails on one smoo
 
 ## ✨ Features
 
-- 🗂️ **Global Multi-CBZ Grid & Library Sidebar** — Open a directory containing multiple `.cbz` archives to view every archive's pages in a single unified scrollable grid, or click any individual archive in the sidebar to focus on it.
+- 🗂️ **Global Multi-CBZ Grid & Scroll-to-Chapter Sidebar** — Open a directory containing multiple `.cbz` archives to view every archive's pages in a single unified scrollable grid. Clicking any chapter in the sidebar smoothly scrolls straight to it on the global grid so you can always drag pages between chapters.
 - ⚡ **Efficient Lazy Loading** — Opening a folder reads only each ZIP central directory (zero upfront decompression). Thumbnails are decoded on background worker threads only for visible rows and managed by a bounded LRU GPU texture cache so large libraries stay fast and light on RAM.
 - 🖱️ **Right-Click Page Management** — Right-click any thumbnail to:
   - Insert new image(s) **before** or **after** that page
   - **Replace** the page with another image
   - **Move Left / Move Right**
   - **Preview Full Size** (or double-click any thumbnail)
+  - **Find Similar Images…** to locate visually similar/duplicate pages across all CBZs
   - **Remove Page** (or remove all selected pages at once)
+- 🔍 **Find Similar Images Pane** — Perceptual hashing (`dHash` + quadrant RGB) scans your entire library in the background and opens a side pane with all matching pages pre-selected. Adjust the tolerance slider, uncheck any pages you want to keep, jump to any match, select them in the grid, or bulk-delete them in one click.
 - 🔀 **Drag & Drop Across CBZs** — Drag a single thumbnail—or a multi-selection of thumbnails—to reorder pages within an archive or move them directly into another `.cbz` archive at any exact position, with a live insertion indicator and viewport edge auto-scroll.
 - ✅ **Multi-Selection & Bulk Actions** — Use `Ctrl + Click` to toggle individual pages, `Shift + Click` to select a continuous range (even across archive boundaries), `Ctrl + A` to select all, and `Delete` (or the toolbar / context menu) to bulk-delete.
-- 🔢 **Lossless Atomic Saves & Sequential Numbering** — Existing image bytes are never re-encoded. Saving writes to a temporary file and atomically replaces the archive, renumbering pages sequentially (`001.jpg`, `002.png`, …, automatically expanding to 4+ digits for 1,000+ pages), preserving metadata files, and automatically updating `<PageCount>` inside `ComicInfo.xml` when present.
+- 🔢 **Lossless Atomic Saves & Sequential Numbering** — Existing image bytes are never re-encoded. Saving writes to a temporary file and atomically replaces the archive, renumbering pages sequentially (`001.jpg`, `002.png`, …, automatically expanding to 4+ digits for 1,000+ pages), preserving metadata files, and automatically updating `<PageCount>` inside `ComicInfo.xml` when present. Saving a CBZ with 0 images automatically deletes the empty `.cbz` file.
 - 🖤 **OLED True Black Theme & Smooth Scrolling** — Powered by `wgpu` with an **OLED Black** (`#000000`) default theme (plus a **Dark Gray** toggle in the toolbar) and frame-rate-independent smooth wheel scrolling.
 - 📥 **External Drag & Drop** — Drop a folder, a `.cbz` file, or image files straight from your file manager onto the window.
 
